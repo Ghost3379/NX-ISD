@@ -120,6 +120,10 @@ void StorageManager::applyConfigToHAL(const DeviceConfig& config) {
   // 6. AI
   HAL::nxAisCoProc = (config.nxAisCoProc != 0);
   HAL::adaptiveSensing = (config.adaptiveSensing != 0);
+
+  // 7. NX-Uplink BLE state (stored in reserved expansion bytes 0..1; defaults to OFF/unpaired)
+  UplinkBridge::setPairedState(config.futureExpansion[1] != 0);
+  UplinkBridge::setBleActive(config.futureExpansion[0] != 0);
 }
 
 void StorageManager::extractConfigFromHAL(DeviceConfig& config) {
@@ -167,6 +171,8 @@ void StorageManager::extractConfigFromHAL(DeviceConfig& config) {
   config.reservedAi = 0;
 
   memset(config.futureExpansion, 0, sizeof(config.futureExpansion));
+  config.futureExpansion[0] = UplinkBridge::isBleActive() ? 1 : 0;
+  config.futureExpansion[1] = UplinkBridge::hasPairedDevice() ? 1 : 0;
   config.crc16 = computeCRC(config);
 }
 

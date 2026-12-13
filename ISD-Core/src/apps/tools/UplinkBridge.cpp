@@ -2,6 +2,7 @@
 #include "DisplayConfig.h"
 #include "../../nx-systems/NX-MSF.h"
 #include "../../Watchface.h"
+#include "../../storage/StorageManager.h"
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -13,6 +14,16 @@ extern Watchface watchface;
 #define BLE_SERVICE_UUID        "8e7f1a01-2b3c-4d5e-9f01-0123456789ab"
 #define BLE_TELEMETRY_CHAR_UUID "8e7f1a02-2b3c-4d5e-9f01-0123456789ab"
 #define BLE_COMMAND_CHAR_UUID   "8e7f1a03-2b3c-4d5e-9f01-0123456789ab"
+
+#ifndef ISD_CORE_FW_VERSION
+  #define ISD_CORE_FW_VERSION "ISD-Core v0p43"
+#endif
+
+#if defined(NX_ISD_HW_V1P3)
+  #define HW_STORAGE_NAME "ZDSD02G NAND"
+#else
+  #define HW_STORAGE_NAME "MicroSD 4-bit"
+#endif
 
 bool UplinkBridge::streamActive = false; // Strictly DORMANT by default - only streams when activated in TOOLS or requested via USB
 uint32_t UplinkBridge::streamIntervalMs = 200; // 5 Hz when active
@@ -29,21 +40,31 @@ uint32_t UplinkBridge::lastMirrorHeartbeat = 0;
 
 bool UplinkBridge::bleActive = false;
 bool UplinkBridge::bleConnected = false;
+bool UplinkBridge::blePairingMode = false;
+bool UplinkBridge::bleHasPairedDevice = false;
+uint32_t UplinkBridge::blePairingEndMs = 0;
+volatile bool UplinkBridge::bleNeedRestartAdv = false;
+volatile bool UplinkBridge::bleJustPaired = false;
+uint32_t UplinkBridge::bleDisconnectMs = 0;
+uint16_t UplinkBridge::bleConnId = 0;
+char UplinkBridge::deviceId[20] = "NX-ISD-0000";
+
+char UplinkBridge::bleRxQueue[UplinkBridge::BLE_RX_QUEUE_SIZE][UplinkBridge::BLE_RX_MAX_LEN] = {{0}};
+volatile uint8_t UplinkBridge::bleRxHead = 0;
+volatile uint8_t UplinkBridge::bleRxTail = 0;
+static portMUX_TYPE bleRxMux = portMUX_INITIALIZER_UNLOCKED;
+
 static BLEServer* pBleServer = nullptr;
 static BLECharacteristic* pBleTelemetryChar = nullptr;
 static BLECharacteristic* pBleCommandChar = nullptr;
 
 class UplinkServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer* pServer) override {
-    UplinkBridge::setBleConnected(true);
-    Serial.println("{\"status\":\"EVENT\",\"evt\":\"ble.connect\"}");
+    UplinkBridge::onBleConnect(pServer ? pServer->getConnId() : 0);
   }
   void onDisconnect(BLEServer* pServer) override {
-    UplinkBridge::setBleConnected(false);
-    Serial.println("{\"status\":\"EVENT\",\"evt\":\"ble.disconnect\"}");
-    if (UplinkBridge::isBleActive()) {
-      BLEDevice::startAdvertising();
-    }
+    (void)pServer;
+    UplinkBridge::onBleDisconnect();
   }
 };
 
@@ -51,7 +72,7 @@ class UplinkCommandCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pChar) override {
     std::string rxVal = pChar->getValue();
     if (!rxVal.empty()) {
-      UplinkBridge::processCommand(rxVal.c_str());
+      UplinkBridge::enqueueBleCommand(rxVal.data(), rxVal.length());
     }
   }
 };
@@ -86,10 +107,206 @@ static inline uint8_t mapPixel(uint8_t x, uint8_t y) {
   }
 }
 
-void UplinkBridge::begin() {
+void UplinkBridge::initDeviceId() {
+  uint64_t mac = ESP.getEfuseMac();
+  uint8_t b4 = (uint8_t)((mac >> 32) & 0xFF);
+  uint8_t b5 = (uint8_t)((mac >> 40) & 0xFF);
+  snprintf(deviceId, sizeof(deviceId), "NX-ISD-%02X%02X", b4, b5);
+}
+
+const char* UplinkBridge::getDeviceId() {
+  return deviceId;
+}
+
+void UplinkBridge::begin(bool autoStartBle) {
+  initDeviceId();
   matrixPower = false;
   HAL::setMatrixPower(false); // Keep PMOS gate OFF (0uA cutoff)
   currentPattern = PATTERN_OFF;
+  if (autoStartBle) {
+    setBleActive(true);
+  }
+}
+
+void UplinkBridge::onBleConnect(uint16_t connId) {
+  bleConnId = connId;
+  bleConnected = true;
+  bleNeedRestartAdv = false;
+  if (blePairingMode) {
+    blePairingMode = false;
+    bleHasPairedDevice = true;
+    bleJustPaired = true;
+  }
+  if (!mirrorActive) {
+    Serial.println("{\"status\":\"EVENT\",\"evt\":\"ble.connect\"}");
+  }
+}
+
+void UplinkBridge::onBleDisconnect() {
+  bleConnected = false;
+  bleDisconnectMs = millis();
+  if (bleActive && (bleHasPairedDevice || blePairingMode)) {
+    bleNeedRestartAdv = true;
+  }
+  if (!mirrorActive) {
+    Serial.println("{\"status\":\"EVENT\",\"evt\":\"ble.disconnect\"}");
+  }
+}
+
+uint16_t UplinkBridge::getPairingRemainingSec() {
+  if (!blePairingMode) return 0;
+  uint32_t now = millis();
+  if (now >= blePairingEndMs) return 0;
+  return (uint16_t)((blePairingEndMs - now + 999) / 1000);
+}
+
+void UplinkBridge::setPairedState(bool paired) {
+  bleHasPairedDevice = paired;
+}
+
+void UplinkBridge::configureBleAdvertising(bool discoverable) {
+  if (!bleActive || !pBleServer) return;
+
+  BLEAdvertising* pAdv = BLEDevice::getAdvertising();
+  pAdv->stop();
+
+  // Manufacturer data: Company ID 0xFFFF (LE) + "NX" + mode (0x01=PAIRING, 0x00=RECONNECT-ONLY)
+  std::string mfg;
+  mfg.push_back((char)0xFF);
+  mfg.push_back((char)0xFF);
+  mfg.push_back('N');
+  mfg.push_back('X');
+  mfg.push_back(discoverable ? (char)0x01 : (char)0x00);
+
+  BLEAdvertisementData advData;
+  advData.setFlags(0x06); // LE General Discoverable + BR/EDR Not Supported
+  advData.setManufacturerData(mfg);
+  if (discoverable) {
+    advData.setCompleteServices(BLEUUID(BLE_SERVICE_UUID));
+  }
+
+  BLEAdvertisementData scanResp;
+  if (discoverable) {
+    scanResp.setName(deviceId);
+  }
+
+  pAdv->setAdvertisementData(advData);
+  pAdv->setScanResponseData(scanResp);
+  pAdv->setScanResponse(discoverable);
+  pAdv->setMinPreferred(0x06);
+  pAdv->setMaxPreferred(0x12);
+  pAdv->start();
+}
+
+void UplinkBridge::startPairing(uint32_t durationMs) {
+  if (!bleActive) {
+    setBleActive(true);
+  }
+  blePairingMode = true;
+  blePairingEndMs = millis() + durationMs;
+  if (!bleConnected) {
+    configureBleAdvertising(true);
+  }
+  char resp[140];
+  snprintf(resp, sizeof(resp),
+    "{\"status\":\"ACK\",\"cmd\":\"ble.pair\",\"pairing\":true,\"timeoutSec\":%lu,\"deviceId\":\"%s\"}",
+    (unsigned long)(durationMs / 1000), deviceId);
+  sendResponse(resp, false);
+}
+
+void UplinkBridge::stopPairing() {
+  if (!blePairingMode) return;
+  blePairingMode = false;
+  if (bleActive && !bleConnected) {
+    if (bleHasPairedDevice) {
+      configureBleAdvertising(false);
+    } else {
+      BLEDevice::getAdvertising()->stop();
+    }
+  }
+}
+
+void UplinkBridge::enqueueBleCommand(const char* data, size_t len) {
+  if (!data || len == 0) return;
+
+  size_t start = 0;
+  while (start < len) {
+    size_t end = start;
+    while (end < len && data[end] != '\n' && data[end] != '\r') {
+      end++;
+    }
+    size_t segLen = end - start;
+    if (segLen > 0) {
+      if (segLen >= BLE_RX_MAX_LEN) {
+        segLen = BLE_RX_MAX_LEN - 1;
+      }
+      portENTER_CRITICAL(&bleRxMux);
+      uint8_t nextHead = (uint8_t)((bleRxHead + 1) % BLE_RX_QUEUE_SIZE);
+      if (nextHead != bleRxTail) {
+        memcpy(bleRxQueue[bleRxHead], data + start, segLen);
+        bleRxQueue[bleRxHead][segLen] = '\0';
+        bleRxHead = nextHead;
+      }
+      portEXIT_CRITICAL(&bleRxMux);
+    }
+    start = end + 1;
+  }
+}
+
+void UplinkBridge::drainBleQueue() {
+  char cmdBuf[BLE_RX_MAX_LEN];
+  while (true) {
+    bool hasCmd = false;
+    portENTER_CRITICAL(&bleRxMux);
+    if (bleRxTail != bleRxHead) {
+      strncpy(cmdBuf, bleRxQueue[bleRxTail], BLE_RX_MAX_LEN - 1);
+      cmdBuf[BLE_RX_MAX_LEN - 1] = '\0';
+      bleRxTail = (uint8_t)((bleRxTail + 1) % BLE_RX_QUEUE_SIZE);
+      hasCmd = true;
+    }
+    portEXIT_CRITICAL(&bleRxMux);
+    if (!hasCmd) break;
+    processCommand(cmdBuf);
+  }
+}
+
+void UplinkBridge::sendBleFramed(const char* payload, size_t len) {
+  if (!bleActive || !bleConnected || !pBleTelemetryChar || !payload || len == 0) {
+    return;
+  }
+
+  uint16_t peerMtu = pBleServer ? pBleServer->getPeerMTU(bleConnId) : 23;
+  uint16_t rawChunk = (peerMtu > 23) ? (uint16_t)(peerMtu - 3) : 20;
+  uint16_t maxChunk = (rawChunk < 500) ? rawChunk : 500;
+
+  char framed[512];
+  size_t maxCopy = sizeof(framed) - 2;
+  size_t copyLen = (len < maxCopy) ? len : maxCopy;
+  memcpy(framed, payload, copyLen);
+  framed[copyLen] = '\n';
+  size_t totalLen = copyLen + 1;
+
+  size_t offset = 0;
+  while (offset < totalLen && bleConnected) {
+    size_t remaining = totalLen - offset;
+    size_t chunkLen = (remaining < (size_t)maxChunk) ? remaining : (size_t)maxChunk;
+    pBleTelemetryChar->setValue((uint8_t*)(framed + offset), chunkLen);
+    pBleTelemetryChar->notify();
+    offset += chunkLen;
+    if (offset < totalLen) {
+      delay(4);
+    }
+  }
+}
+
+void UplinkBridge::sendResponse(const char* payload, bool toBle) {
+  if (!payload) return;
+  if (!mirrorActive) {
+    Serial.println(payload);
+  }
+  if (toBle) {
+    sendBleFramed(payload, strlen(payload));
+  }
 }
 
 void UplinkBridge::setStreamRateHz(uint8_t hz) {
@@ -197,7 +414,8 @@ void UplinkBridge::setBleActive(bool active) {
   bleActive = active;
 
   if (bleActive) {
-    BLEDevice::init("NX-ISD-UPLINK");
+    initDeviceId();
+    BLEDevice::init(deviceId);
     BLEDevice::setMTU(512);
     pBleServer = BLEDevice::createServer();
     pBleServer->setCallbacks(new UplinkServerCallbacks());
@@ -206,7 +424,7 @@ void UplinkBridge::setBleActive(bool active) {
 
     pBleTelemetryChar = pService->createCharacteristic(
       BLE_TELEMETRY_CHAR_UUID,
-      BLECharacteristic::PROPERTY_NOTIFY
+      BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ
     );
     pBleTelemetryChar->addDescriptor(new BLE2902());
 
@@ -218,15 +436,21 @@ void UplinkBridge::setBleActive(bool active) {
 
     pService->start();
 
-    BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
-    pAdvertising->addServiceUUID(BLE_SERVICE_UUID);
-    pAdvertising->setScanResponse(true);
-    pAdvertising->setMinPreferred(0x06);
-    BLEDevice::startAdvertising();
+    // Never broadcast openly on activation:
+    // - If already paired, advertise silently (mode 0x00) for background reconnect only.
+    // - If not paired yet, stay invisible until user triggers "Add New Device" (ble.pair).
+    if (blePairingMode) {
+      configureBleAdvertising(true);
+    } else if (bleHasPairedDevice) {
+      configureBleAdvertising(false);
+    }
 
-    Serial.println("{\"status\":\"ACK\",\"cmd\":\"ble.start\",\"bleActive\":true}");
+    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"ble.start\",\"bleActive\":true,\"paired\":%s,\"deviceId\":\"%s\"}\n",
+      bleHasPairedDevice ? "true" : "false", deviceId);
   } else {
     bleConnected = false;
+    blePairingMode = false;
+    bleNeedRestartAdv = false;
     if (pBleServer) {
       BLEDevice::deinit(true);
       pBleServer = nullptr;
@@ -288,23 +512,26 @@ void UplinkBridge::processCommand(const char* cmd) {
   // 2. Stream Control (stream.start, stream.stop, stream.rate)
   if (strcmp(cmd, "stream.start") == 0 || strcmp(cmd, "stream.on") == 0) {
     streamActive = true;
-    Serial.println("{\"status\":\"ACK\",\"cmd\":\"stream.start\",\"active\":true}");
+    sendResponse("{\"status\":\"ACK\",\"cmd\":\"stream.start\",\"active\":true}");
     return;
   }
   if (strcmp(cmd, "stream.stop") == 0 || strcmp(cmd, "stream.off") == 0) {
     streamActive = false;
-    Serial.println("{\"status\":\"ACK\",\"cmd\":\"stream.stop\",\"active\":false}");
+    sendResponse("{\"status\":\"ACK\",\"cmd\":\"stream.stop\",\"active\":false}");
     return;
   }
   if (strncmp(cmd, "stream.rate=", 12) == 0) {
     int hz = atoi(cmd + 12);
     setStreamRateHz((uint8_t)constrain(hz, 1, 100));
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"stream.rate\",\"val\":%d}\n", hz);
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ACK\",\"cmd\":\"stream.rate\",\"val\":%d}", hz);
+    sendResponse(resp);
     return;
   }
 
   // 2b. Display Live Mirror Control (mirror.start, mirror.stop, mirror.ping)
   if (strcmp(cmd, "mirror.start") == 0 || strcmp(cmd, "display.mirror=1") == 0) {
+    streamActive = false;
     setMirrorActive(true);
     Serial.println("{\"status\":\"ACK\",\"cmd\":\"mirror.start\",\"active\":true}");
     return;
@@ -316,7 +543,6 @@ void UplinkBridge::processCommand(const char* cmd) {
   }
   if (strcmp(cmd, "mirror.ping") == 0) {
     lastMirrorHeartbeat = millis();
-    Serial.println("{\"status\":\"ACK\",\"cmd\":\"mirror.ping\"}");
     return;
   }
 
@@ -368,30 +594,20 @@ void UplinkBridge::processCommand(const char* cmd) {
   // 4. NeoPixel Matrix Power (npm.power=1 / 0)
   if (strncmp(cmd, "npm.power=", 10) == 0) {
     int val = atoi(cmd + 10);
-    matrixPower = (val != 0);
-    if (matrixPower) {
-      HAL::setMatrixPower(true);
-      delay(10); // allow rail capacitor to charge
-      FastLED.setBrightness(matrixBrightness);
-      FastLED.clear(true);
-      currentPattern = PATTERN_CYBER_RADAR;
-    } else {
-      currentPattern = PATTERN_OFF;
-      FastLED.clear(true);
-      HAL::setMatrixPower(false);
-    }
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"npm.power\",\"val\":%d}\n", matrixPower);
+    setMatrixPower(val != 0);
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ACK\",\"cmd\":\"npm.power\",\"val\":%d}", matrixPower ? 1 : 0);
+    sendResponse(resp);
     return;
   }
 
   // 5. NeoPixel Matrix Brightness (npm.brightness=80)
   if (strncmp(cmd, "npm.brightness=", 15) == 0) {
     int val = atoi(cmd + 15);
-    matrixBrightness = (uint8_t)constrain(val, 0, 80);
-    if (matrixPower) {
-      FastLED.setBrightness(matrixBrightness);
-    }
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"npm.brightness\",\"val\":%d}\n", matrixBrightness);
+    setMatrixBrightness((uint8_t)constrain(val, 0, 80));
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ACK\",\"cmd\":\"npm.brightness\",\"val\":%d}", matrixBrightness);
+    sendResponse(resp);
     return;
   }
 
@@ -406,7 +622,14 @@ void UplinkBridge::processCommand(const char* cmd) {
     else if (strcmp(pat, "quantum_ripple") == 0) currentPattern = PATTERN_QUANTUM_RIPPLE;
     else if (strcmp(pat, "off") == 0) currentPattern = PATTERN_OFF;
     matrixStep = 0;
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"npm.pattern\",\"val\":\"%s\"}\n", pat);
+    if (currentPattern != PATTERN_OFF && !matrixPower) {
+      setMatrixPower(true);
+    } else if (currentPattern == PATTERN_OFF && matrixPower) {
+      FastLED.clear(true);
+    }
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ACK\",\"cmd\":\"npm.pattern\",\"val\":\"%s\"}", pat);
+    sendResponse(resp);
     return;
   }
 
@@ -441,20 +664,40 @@ void UplinkBridge::processCommand(const char* cmd) {
   if (strncmp(cmd, "buzzer.enable=", 14) == 0) {
     int val = atoi(cmd + 14);
     buzzerEnabled = (val != 0);
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"buzzer.enable\",\"val\":%d}\n", buzzerEnabled);
+    HAL::silentMode = !buzzerEnabled;
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ACK\",\"cmd\":\"buzzer.enable\",\"val\":%d}", buzzerEnabled ? 1 : 0);
+    sendResponse(resp);
     return;
   }
 
-  // 11. RTC Sync (rtc.sync=1727989345)
+  // 11. RTC Sync (rtc.sync=<epoch> or rtc.sync=<epoch>,<tzOffsetSec>)
   if (strncmp(cmd, "rtc.sync=", 9) == 0) {
-    time_t epoch = (time_t)atol(cmd + 9);
-    if (epoch > 1700000000 && HAL::rtcReady) {
-      struct tm* t = gmtime(&epoch);
+    const char* arg = cmd + 9;
+    long epochVal = atol(arg);
+    long tzOffset = 0;
+    const char* comma = strchr(arg, ',');
+    if (comma) {
+      tzOffset = atol(comma + 1);
+    }
+    time_t localEpoch = (time_t)(epochVal + tzOffset);
+    bool synced = false;
+    char timeBuf[16] = "--:--:--";
+    char dateBuf[16] = "--/--/----";
+    if (epochVal > 1700000000L && HAL::rtcReady) {
+      struct tm* t = gmtime(&localEpoch);
       if (t) {
         HAL::rtcClock.setTime(t->tm_sec, t->tm_min, t->tm_hour, t->tm_wday + 1, t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+        snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d", t->tm_hour, t->tm_min, t->tm_sec);
+        snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d", t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
+        synced = true;
       }
     }
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"rtc.sync\",\"epoch\":%ld}\n", (long)epoch);
+    char resp[192];
+    snprintf(resp, sizeof(resp),
+      "{\"status\":\"ACK\",\"cmd\":\"rtc.sync\",\"synced\":%s,\"epoch\":%ld,\"rtcTime\":\"%s\",\"rtcDate\":\"%s\"}",
+      synced ? "true" : "false", epochVal, timeBuf, dateBuf);
+    sendResponse(resp);
     return;
   }
 
@@ -466,11 +709,13 @@ void UplinkBridge::processCommand(const char* cmd) {
 
   // 13. Ping / System Ping
   if (strcmp(cmd, "ping") == 0 || strcmp(cmd, "sys.ping=1") == 0 || strcmp(cmd, "sys.ping") == 0) {
-    Serial.printf("{\"status\":\"PONG\",\"ms\":%lu}\n", millis());
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"status\":\"PONG\",\"ms\":%lu,\"deviceId\":\"%s\"}", millis(), deviceId);
+    sendResponse(resp);
     return;
   }
 
-  // 14. BLE Uplink Control (ble.start, ble.stop, ble.status)
+  // 14. BLE Uplink Control (ble.start, ble.stop, ble.pair, ble.status)
   if (strcmp(cmd, "ble.start") == 0 || strcmp(cmd, "ble.on") == 0 || strcmp(cmd, "ble.enable=1") == 0) {
     setBleActive(true);
     return;
@@ -479,25 +724,54 @@ void UplinkBridge::processCommand(const char* cmd) {
     setBleActive(false);
     return;
   }
+  if (strcmp(cmd, "ble.pair") == 0 || strcmp(cmd, "ble.pair=1") == 0) {
+    startPairing(60000);
+    return;
+  }
+  if (strcmp(cmd, "ble.pair=0") == 0) {
+    stopPairing();
+    sendResponse("{\"status\":\"ACK\",\"cmd\":\"ble.pair\",\"pairing\":false}", false);
+    return;
+  }
   if (strcmp(cmd, "ble.status") == 0) {
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"ble.status\",\"bleActive\":%s,\"bleConnected\":%s}\n",
+    char resp[200];
+    snprintf(resp, sizeof(resp),
+      "{\"status\":\"ACK\",\"cmd\":\"ble.status\",\"bleActive\":%s,\"bleConnected\":%s,\"pairing\":%s,\"paired\":%s,\"deviceId\":\"%s\"}",
       bleActive ? "true" : "false",
-      bleConnected ? "true" : "false"
+      bleConnected ? "true" : "false",
+      blePairingMode ? "true" : "false",
+      bleHasPairedDevice ? "true" : "false",
+      deviceId
     );
+    sendResponse(resp);
     return;
   }
 
-  // 15. System Information & Health Diagnostics (CLI Inspection)
+  // 15. System Information & Health Diagnostics (CLI & NX-Uplink Identity Handshake)
   if (strcmp(cmd, "sys.info") == 0) {
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"sys.info\",\"chip\":\"ESP32-S3-WROOM-1\",\"cpuMHz\":%u,\"freeHeap\":%u,\"freePsram\":%u,\"uptimeMs\":%lu,\"stream\":%s,\"ble\":%s,\"screenStandby\":%s}\n",
+    char resp[420];
+    snprintf(resp, sizeof(resp),
+      "{\"status\":\"ACK\",\"cmd\":\"sys.info\",\"deviceType\":\"NX-ISD\",\"deviceId\":\"%s\",\"hwRev\":\"%s\",\"fwVersion\":\"%s\",\"chip\":\"ESP32-S3-WROOM-1\",\"storage\":\"%s\",\"sdReady\":%s,\"cpuMHz\":%u,\"freeHeap\":%u,\"freePsram\":%u,\"uptimeMs\":%lu,\"stream\":%s,\"ble\":%s,\"screenStandby\":%s,\"sensors\":{\"imu\":%s,\"env\":%s,\"als\":%s,\"hr\":%s,\"fuel\":%s,\"rtc\":%s}}",
+      deviceId,
+      HW_REVISION_STRING,
+      ISD_CORE_FW_VERSION,
+      HW_STORAGE_NAME,
+      StorageManager::isAvailable() ? "true" : "false",
       ESP.getCpuFreqMHz(),
       ESP.getFreeHeap(),
       ESP.getFreePsram(),
       millis(),
       streamActive ? "true" : "false",
       bleActive ? "true" : "false",
-      watchface.isInStandby() ? "true" : "false"
+      watchface.isInStandby() ? "true" : "false",
+      HAL::imuReady ? "true" : "false",
+      HAL::envSensorReady ? "true" : "false",
+      HAL::lightSensorReady ? "true" : "false",
+      HAL::heartRateReady ? "true" : "false",
+      HAL::fuelGaugeReady ? "true" : "false",
+      HAL::rtcReady ? "true" : "false"
     );
+    sendResponse(resp);
     return;
   }
 
@@ -510,22 +784,27 @@ void UplinkBridge::processCommand(const char* cmd) {
     }
     static float baseGas = 150.0f;
     NX_MSF::AirQualityAnalysis a = NX_MSF::calculateAirQuality(s.gas, s.temp, s.hum, baseGas);
-    Serial.printf("{\"status\":\"ACK\",\"cmd\":\"sys.sensors\",\"ts\":%lu,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,\"heading\":%.1f,\"temp\":%.1f,\"hum\":%.1f,\"press\":%.1f,\"gas\":%.0f,\"iaq\":%d,\"lux\":%.1f,\"hr\":%.0f,\"spo2\":%.0f,\"batt\":%.0f,\"voltage\":%.2f,\"charging\":%s}\n",
-      millis(), s.roll, s.pitch, s.yaw, s.heading, s.temp, s.hum, s.press, s.gas, a.iaqScore, s.lightLux, s.heartRate, s.spo2, s.batPercent, s.batVoltage, s.isCharging ? "true" : "false"
+    char resp[360];
+    snprintf(resp, sizeof(resp),
+      "{\"status\":\"ACK\",\"cmd\":\"sys.sensors\",\"ts\":%lu,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,\"heading\":%.1f,\"temp\":%.1f,\"hum\":%.1f,\"press\":%.1f,\"gas\":%.0f,\"iaq\":%d,\"lux\":%.1f,\"hr\":%.0f,\"spo2\":%.0f,\"batt\":%.0f,\"voltage\":%.2f,\"charging\":%s,\"usb\":%s,\"rtcTime\":\"%s\",\"rtcDate\":\"%s\"}",
+      millis(), s.roll, s.pitch, s.yaw, s.heading, s.temp, s.hum, s.press, s.gas, a.iaqScore, s.lightLux, s.heartRate, s.spo2, s.batPercent, s.batVoltage, s.isCharging ? "true" : "false", s.usbConnected ? "true" : "false", s.rtcTime, s.rtcDate
     );
+    sendResponse(resp);
     return;
   }
 
   // 17. System Reboot
   if (strcmp(cmd, "sys.reboot") == 0 || strcmp(cmd, "reboot") == 0) {
-    Serial.println("{\"status\":\"ACK\",\"cmd\":\"sys.reboot\"}");
+    sendResponse("{\"status\":\"ACK\",\"cmd\":\"sys.reboot\"}");
     delay(100);
     ESP.restart();
     return;
   }
 
   // Fallback generic ACK
-  Serial.printf("{\"status\":\"ACK\",\"cmd\":\"%s\"}\n", cmd);
+  char resp[160];
+  snprintf(resp, sizeof(resp), "{\"status\":\"ACK\",\"cmd\":\"%s\"}", cmd);
+  sendResponse(resp);
 }
 
 void UplinkBridge::updateMatrixAnimation() {
@@ -627,11 +906,39 @@ void UplinkBridge::updateMatrixAnimation() {
 }
 
 void UplinkBridge::update(const SensorState& state) {
-  // 1. Ingest Incoming Commands from Serial (USB-CDC)
+  // 1. Ingest Incoming Commands from Serial (USB-CDC) and Thread-Safe BLE Queue
   pollSerial();
+  drainBleQueue();
+
+  uint32_t now = millis();
+
+  // 1b. Handle pairing completion persistence on Core 1
+  if (bleJustPaired) {
+    bleJustPaired = false;
+    HAL::buzzPip(4200, 20);
+    StorageManager::extractConfigFromHAL(StorageManager::getActiveConfig());
+    StorageManager::saveConfig(StorageManager::getActiveConfig());
+  }
+
+  // 1c. Expire 60-second pairing window automatically
+  if (blePairingMode && now >= blePairingEndMs) {
+    stopPairing();
+  }
+
+  // 1d. Safely restart BLE advertising after peer disconnect (reconnect-only mode unless pairing)
+  if (bleActive && bleNeedRestartAdv && !bleConnected && (now - bleDisconnectMs >= 150)) {
+    bleNeedRestartAdv = false;
+    if (blePairingMode) {
+      configureBleAdvertising(true);
+    } else if (bleHasPairedDevice) {
+      configureBleAdvertising(false);
+    }
+    if (!mirrorActive) {
+      Serial.println("{\"status\":\"EVENT\",\"evt\":\"ble.advertising\"}");
+    }
+  }
 
   // 2. Stream Out Telemetry Packets (Line-delimited JSON)
-  uint32_t now = millis();
   if (streamActive && (now - lastStreamTime >= streamIntervalMs)) {
     lastStreamTime = now;
     packetsSent++;
@@ -645,10 +952,9 @@ void UplinkBridge::update(const SensorState& state) {
     float calcAy = -sinf(radRoll);
     float calcAz = cosf(radPitch) * cosf(radRoll);
 
-    // Format clean JSON packet matching nx-uplink normalizer schema (all pure float/uint)
-    char telemetryBuf[280];
-    snprintf(telemetryBuf, sizeof(telemetryBuf),
-      "{\"ts\":%lu,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"temp\":%.1f,\"hum\":%.1f,\"press\":%.1f,\"gas\":%.0f,\"iaq\":%d,\"lux\":%.1f,\"hr\":%.0f,\"spo2\":%.0f,\"batt\":%.0f,\"voltage\":%.2f,\"charging\":%s}",
+    char telemetryBuf[340];
+    int len = snprintf(telemetryBuf, sizeof(telemetryBuf),
+      "{\"ts\":%lu,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"temp\":%.1f,\"hum\":%.1f,\"press\":%.1f,\"gas\":%.0f,\"iaq\":%d,\"lux\":%.1f,\"hr\":%.0f,\"spo2\":%.0f,\"batt\":%.0f,\"voltage\":%.2f,\"charging\":%s,\"usb\":%s,\"rtcTime\":\"%s\",\"rtcDate\":\"%s\"}",
       now,
       state.roll,
       state.pitch,
@@ -666,18 +972,21 @@ void UplinkBridge::update(const SensorState& state) {
       state.spo2,
       state.batPercent,
       state.batVoltage,
-      state.isCharging ? "true" : "false"
+      state.isCharging ? "true" : "false",
+      state.usbConnected ? "true" : "false",
+      state.rtcTime,
+      state.rtcDate
     );
 
-    // USB-CDC Serial Stream
-    if (streamActive) {
-      Serial.println(telemetryBuf);
-    }
-
-    // Wireless BLE Notification
-    if (bleActive && bleConnected && pBleTelemetryChar) {
-      pBleTelemetryChar->setValue((uint8_t*)telemetryBuf, strlen(telemetryBuf));
-      pBleTelemetryChar->notify();
+    if (len > 0) {
+      size_t maxBuf = sizeof(telemetryBuf) - 1;
+      size_t clampedLen = ((size_t)len < maxBuf) ? (size_t)len : maxBuf;
+      if (!mirrorActive) {
+        Serial.println(telemetryBuf);
+      }
+      if (bleActive && bleConnected && pBleTelemetryChar) {
+        sendBleFramed(telemetryBuf, clampedLen);
+      }
     }
   }
 

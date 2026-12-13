@@ -46,6 +46,7 @@ try:
     from rich.panel import Panel
     from rich.live import Live
     from rich.text import Text
+    from rich.markup import escape as rich_escape
     from rich import box
     RICH_AVAILABLE = True
     console = Console()
@@ -108,18 +109,38 @@ class ISDDevice:
 
     @staticmethod
     def detect_ports() -> List[str]:
-        """Detect potential ESP32-S3 USB CDC serial ports."""
+        """Detect ESP32-S3 / NX-ISD USB CDC serial ports, ignoring phantom ttyS* and phone modems."""
         if not SERIAL_AVAILABLE:
             return []
-        ports = []
+
+        espressif_ports: List[str] = []
+        uart_ports: List[str] = []
+        other_usb_ports: List[str] = []
+
         for p in serial.tools.list_ports.comports():
+            dev = p.device or ""
             desc = (p.description or "").lower()
             hwid = (p.hwid or "").lower()
-            if "esp32" in desc or "303a" in hwid or "usb serial" in desc or "cdc" in desc or "ch340" in desc or "cp210" in desc:
-                ports.append(p.device)
-            elif p.device not in ports:
-                ports.append(p.device)
-        return ports
+            mfg = (getattr(p, "manufacturer", None) or "").lower()
+
+            if dev.startswith("/dev/ttyS") and (p.vid is None or hwid == "n/a"):
+                continue
+
+            if p.vid == 0x04E8 or "samsung" in desc or "samsung" in mfg or "modem" in desc:
+                continue
+
+            if p.vid == 0x303A or "303a" in hwid or "esp32" in desc or "espressif" in desc or "espressif" in mfg:
+                espressif_ports.append(dev)
+            elif any(k in desc for k in ("ch340", "cp210", "ftdi", "usb serial", "jtag", "uart")):
+                uart_ports.append(dev)
+            elif p.vid is not None or dev.startswith("COM") or dev.startswith("/dev/ttyACM") or dev.startswith("/dev/ttyUSB"):
+                other_usb_ports.append(dev)
+
+        if espressif_ports:
+            return espressif_ports
+        if uart_ports:
+            return uart_ports
+        return other_usb_ports
 
     def connect(self) -> bool:
         if not SERIAL_AVAILABLE:
@@ -149,6 +170,9 @@ class ISDDevice:
             self.ser.dtr = True
             self.ser.rts = False
             time.sleep(0.05)
+            self.ser.write(b"\n")
+            self.ser.flush()
+            time.sleep(0.05)
             self.ser.reset_input_buffer()
             return True
         except Exception as e:
@@ -176,17 +200,27 @@ class ISDDevice:
             self.ser.write((clean_cmd + "\n").encode("utf-8"))
             self.ser.flush()
 
+            expected_cmd = clean_cmd.split("=")[0]
             deadline = time.time() + timeout
+            fallback = None
             while time.time() < deadline:
                 line = self.ser.readline().decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
                 try:
                     data = json.loads(line)
-                    return data
+                    if not isinstance(data, dict):
+                        continue
+                    if data.get("status") == "EVENT":
+                        continue
+                    resp_cmd = data.get("cmd")
+                    if resp_cmd is None or resp_cmd == expected_cmd or expected_cmd in ("ping", "sys.ping"):
+                        return data
+                    if fallback is None:
+                        fallback = data
                 except json.JSONDecodeError:
                     continue
-            return None
+            return fallback
         except Exception as e:
             log_err(f"Serial communication error: {e}")
             return None
@@ -1136,11 +1170,73 @@ def cmd_mirror(dev: ISDDevice, scale: int = 2, web: bool = False, web_only: bool
             log_info("Display mirror stopped.")
         return
 
-    # Attempt to open native Tkinter Desktop Mirror window
+    # Attempt to open native Tkinter Desktop Mirror window (or GTK3 on Linux)
     try:
         import tkinter as tk
     except ImportError:
-        log_warn("Tkinter is not available. Falling back to web mirror...")
+        try:
+            import gi
+            gi.require_version("Gtk", "3.0")
+            from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+            w, h = 240, 240
+            sw, sh = w * scale, h * scale
+
+            win = Gtk.Window(title=f"NX-ISD // Live Display Mirror [{sw}x{sh} @ {scale}x]")
+            win.set_resizable(False)
+            css = b"window { background-color: #090a0f; }"
+            prov = Gtk.CssProvider()
+            prov.load_from_data(css)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+            img = Gtk.Image()
+            blank = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, sw, sh)
+            blank.fill(0x000000FF)
+            img.set_from_pixbuf(blank)
+            win.add(img)
+
+            def on_gtk_key(_w, ev):
+                if ev.keyval in (Gdk.KEY_Escape, Gdk.KEY_q, Gdk.KEY_Q, Gdk.KEY_x, Gdk.KEY_X):
+                    win.destroy()
+                    return True
+                return False
+
+            win.connect("key-press-event", on_gtk_key)
+            win.connect("destroy", lambda _w: Gtk.main_quit())
+
+            def tick_gtk():
+                if not receiver.running:
+                    win.destroy()
+                    return False
+                rgb = receiver.get_latest_frame()
+                if rgb and len(rgb) == w * h * 3:
+                    pb = GdkPixbuf.Pixbuf.new_from_bytes(
+                        GLib.Bytes.new(rgb), GdkPixbuf.Colorspace.RGB, False, 8, w, h, w * 3
+                    )
+                    if scale > 1:
+                        pb = pb.scale_simple(sw, sh, GdkPixbuf.InterpType.NEAREST)
+                    img.set_from_pixbuf(pb)
+                return True
+
+            GLib.timeout_add(33, tick_gtk)
+            win.show_all()
+            try:
+                Gtk.main()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if httpd:
+                    try: httpd.shutdown()
+                    except Exception: pass
+                receiver.stop()
+                log_info("Display mirror stopped.")
+            return
+        except Exception:
+            pass
+
+        log_warn("Tkinter & GTK3 unavailable. Falling back to web mirror...")
         if not httpd:
             try:
                 httpd = start_web_mirror(receiver, port=web_port)
@@ -2023,7 +2119,7 @@ def interactive_shell(dev: ISDDevice):
         try:
             status_tag = f"[{dev.port}]" if (dev.ser and dev.ser.is_open) else "[OFFLINE]"
             path_tag = f" {fs.current_path}" if fs.current_path != "/" else ""
-            prompt = f"NX-ISD {status_tag}{path_tag} > " if not RICH_AVAILABLE else f"[bold #FFB000]NX-ISD[/bold #FFB000] [dim]{status_tag}[/dim][cyan]{path_tag}[/cyan] [dim]>[/dim] "
+            prompt = f"NX-ISD {status_tag}{path_tag} > " if not RICH_AVAILABLE else f"[bold #FFB000]NX-ISD[/bold #FFB000] [dim]{rich_escape(status_tag)}[/dim][cyan]{rich_escape(path_tag)}[/cyan] [dim]>[/dim] "
             if RICH_AVAILABLE:
                 cmd_input = console.input(prompt).strip()
             else:
@@ -2168,8 +2264,9 @@ def interactive_shell(dev: ISDDevice):
                 log_success("Reboot signal transmitted.")
             elif verb == "sync":
                 epoch = int(time.time())
-                res = dev.send_command(f"rtc.sync={epoch}")
-                log_success(f"RTC clock synchronized to epoch {epoch} ({res})")
+                tz_offset = -time.altzone if (time.daylight and time.localtime().tm_isdst > 0) else -time.timezone
+                res = dev.send_command(f"rtc.sync={epoch},{tz_offset}")
+                log_success(f"RTC clock synchronized to epoch {epoch} (tz {tz_offset:+d}s) ({res})")
             elif verb == "raw":
                 raw_cmd = " ".join(args)
                 res = dev.send_command(raw_cmd)
@@ -2346,8 +2443,9 @@ def main():
                 log_success("Reboot signal transmitted.")
             elif args.command == "sync":
                 epoch = int(time.time())
-                res = dev.send_command(f"rtc.sync={epoch}")
-                log_success(f"RTC clock synchronized to epoch {epoch} ({res})")
+                tz_offset = -time.altzone if (time.daylight and time.localtime().tm_isdst > 0) else -time.timezone
+                res = dev.send_command(f"rtc.sync={epoch},{tz_offset}")
+                log_success(f"RTC clock synchronized to epoch {epoch} (tz {tz_offset:+d}s) ({res})")
             elif args.command == "raw":
                 res = dev.send_command(args.cmd)
                 if RICH_AVAILABLE:

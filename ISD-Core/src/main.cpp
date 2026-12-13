@@ -594,14 +594,16 @@ void loop() {
       }
     }
 
-    if (navBtn || navLeft || navPush || navRight || usbPlugged || tiltWake) {
+    if (navBtn || navLeft || navPush || navRight || usbPlugged || tiltWake || UplinkBridge::isMirrorActive()) {
       if (tiltWake) {
         Serial.println("[PWR] Waking from Standby via Tilt-to-Wake Gesture!");
-      } else {
+      } else if (!UplinkBridge::isMirrorActive()) {
         Serial.println("[PWR] Waking from Standby via User Input...");
       }
       watchface.wakeFromStandby();
-      currentScreen = SCREEN_WATCHFACE;
+      if (!UplinkBridge::isMirrorActive()) {
+        currentScreen = SCREEN_WATCHFACE;
+      }
       lastActivityMs = millis();
       wakeTimeMs = millis();
       tiltSleepStartMs = 0;
@@ -612,14 +614,16 @@ void loop() {
       navPush = false;
       navRight = false;
     } else {
-      delay(40);
+      // Keep BLE/USB Uplink & matrix alive even while display is in standby
+      UplinkBridge::update(localState);
+      delay(25);
       return; // Skip rendering frames to save CPU and power
     }
   } else {
     prevUsb = localState.usbConnected;
 
-    // A. Tilt Back to Sleep Check (when arm returns to resting or hanging down)
-    if (HAL::tiltMode != TILT_OFF && localState.imuDataReady) {
+    // A. Tilt Back to Sleep Check (suppressed during live USB display mirror)
+    if (!UplinkBridge::isMirrorActive() && HAL::tiltMode != TILT_OFF && localState.imuDataReady) {
       bool currentlyViewing = isViewingAngle(localState.roll, localState.pitch, HAL::tiltMode);
       bool currentlyResting = isRestingAngle(localState.roll, localState.pitch);
 
@@ -644,8 +648,8 @@ void loop() {
       }
     }
 
-    // B. Wrist Cover to Sleep Check (covering OPT3001 and screen with palm/wrist)
-    if (HAL::wristCoverSleep) {
+    // B. Wrist Cover to Sleep Check (suppressed during live USB display mirror)
+    if (!UplinkBridge::isMirrorActive() && HAL::wristCoverSleep) {
       if (localState.lightLux > 4.0f) {
         ambientLuxBaseline = (ambientLuxBaseline * 0.90f) + (localState.lightLux * 0.10f);
       }
@@ -670,9 +674,9 @@ void loop() {
     }
 
     // C. Inactivity Standby Timeout Check (0 = NEVER)
-    // Note: Pause display timeout during active HRM measurement session in AppVitals
+    // Note: Pause display timeout during active HRM, BLE pairing, or live USB display mirror
     bool hrmMeasuring = (currentScreen == SCREEN_APP_VITALS && appVitals.isMeasuring());
-    if (navBtn || navLeft || navPush || navRight || curPush || curBtn || curLeft || curRight || localState.fingerDetected || hrmMeasuring) {
+    if (navBtn || navLeft || navPush || navRight || curPush || curBtn || curLeft || curRight || localState.fingerDetected || hrmMeasuring || UplinkBridge::isBlePairing() || UplinkBridge::isMirrorActive()) {
       lastActivityMs = millis();
     } else if (HAL::screenTimeoutSec > 0) {
       if (millis() - lastActivityMs >= (uint32_t)HAL::screenTimeoutSec * 1000UL) {
@@ -820,10 +824,12 @@ void loop() {
   } else if (currentScreen == SCREEN_APP_TOOLS) {
     // Tools Navigation
     if (navBtn) {
-      // Exit Tools back to App Menu
-      Serial.println("[NAV] Exiting TOOLS App back to App Menu");
-      currentScreen = SCREEN_APPMENU;
-      return;
+      if (!appTools.handleNavBtn()) {
+        // Exit Tools back to App Menu
+        Serial.println("[NAV] Exiting TOOLS App back to App Menu");
+        currentScreen = SCREEN_APPMENU;
+        return;
+      }
     }
     if (navLeft) {
       appTools.handleNavLeft();

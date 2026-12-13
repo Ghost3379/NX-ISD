@@ -30,6 +30,21 @@ private:
   // BLE state
   static bool bleActive;
   static bool bleConnected;
+  static bool blePairingMode;
+  static bool bleHasPairedDevice;
+  static uint32_t blePairingEndMs;
+  static volatile bool bleNeedRestartAdv;
+  static volatile bool bleJustPaired;
+  static uint32_t bleDisconnectMs;
+  static uint16_t bleConnId;
+  static char deviceId[20];
+
+  // Thread-safe BLE RX command queue (BLE task -> Core 1 main loop)
+  static constexpr uint8_t BLE_RX_QUEUE_SIZE = 8;
+  static constexpr uint16_t BLE_RX_MAX_LEN = 256;
+  static char bleRxQueue[BLE_RX_QUEUE_SIZE][BLE_RX_MAX_LEN];
+  static volatile uint8_t bleRxHead;
+  static volatile uint8_t bleRxTail;
 
   // NeoPixel matrix state
   static bool matrixPower;
@@ -50,12 +65,19 @@ private:
   static volatile bool virtualNavBtn;
 
   static void updateMatrixAnimation();
+  static void sendBleFramed(const char* payload, size_t len);
+  static void sendResponse(const char* payload, bool toBle = true);
+  static void drainBleQueue();
+  static void initDeviceId();
+  static void configureBleAdvertising(bool discoverable);
 
 public:
-  static void begin();
+  static void begin(bool autoStartBle = false);
   static void pollSerial();
+  static void enqueueBleCommand(const char* data, size_t len);
   static void processCommand(const char* cmd);
   static void update(const SensorState& state);
+  static const char* getDeviceId();
 
   // Virtual navigation consumption
   static bool consumeNavLeft();
@@ -93,6 +115,13 @@ public:
   // BLE Uplink Bridge
   static bool isBleActive() { return bleActive; }
   static bool isBleConnected() { return bleConnected; }
+  static bool isBlePairing() { return blePairingMode; }
+  static bool hasPairedDevice() { return bleHasPairedDevice; }
+  static uint16_t getPairingRemainingSec();
   static void setBleActive(bool active);
-  static void setBleConnected(bool connected) { bleConnected = connected; }
+  static void setPairedState(bool paired);
+  static void startPairing(uint32_t durationMs = 60000);
+  static void stopPairing();
+  static void onBleConnect(uint16_t connId);
+  static void onBleDisconnect();
 };
